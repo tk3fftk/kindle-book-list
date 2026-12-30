@@ -5,8 +5,9 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(require.resolve("../kindle_book_from_gmail.js"), "utf8");
 
-function setup(rows = [], onLock = () => {}) {
+function setup(rows = [], onLock = () => {}, failAt) {
   const events = [];
+  const logs = [];
   const sheet = {
     getLastRow: () => rows.length,
     getRange(start, column, count, width) {
@@ -19,6 +20,7 @@ function setup(rows = [], onLock = () => {}) {
           assert.equal(start, rows.length + 1);
           assert.equal(values.length, count);
           events.push("write");
+          if (failAt === "write") throw new Error("write failed");
           rows.push(...values.map(row => Array.from(row)));
         },
       };
@@ -26,10 +28,13 @@ function setup(rows = [], onLock = () => {}) {
   };
   const context = {
     PropertiesService: { getScriptProperties: () => ({ getProperty: () => "test" }) },
-    Logger: { log() {} },
+    Logger: { log: message => logs.push(message) },
     SpreadsheetApp: {
       openById: () => ({ getSheetById: () => sheet }),
-      flush: () => events.push("flush"),
+      flush() {
+        events.push("flush");
+        if (failAt === "flush") throw new Error("flush failed");
+      },
     },
     LockService: {
       getScriptLock: () => ({
@@ -50,7 +55,7 @@ function setup(rows = [], onLock = () => {}) {
     const books = context.removeDuplicates(titles.map(title => ({ title })));
     return { ...context.appendToSpreadsheet(books) };
   }
-  return { rows, events, run };
+  return { rows, events, logs, run, append: context.appendToSpreadsheet };
 }
 
 test("first import deduplicates titles and a repeat skips author lookup", () => {
@@ -88,3 +93,31 @@ test("lock timeout reports failure without writing", () => {
   assert.deepEqual(run("Book"), { success: false, booksAdded: 0, error: "timeout" });
   assert.deepEqual(rows, []);
 });
+
+test("direct append deduplicates the batch before author lookup", () => {
+  const { append, rows, events, logs } = setup();
+  const result = append([{ title: "Book" }, { title: " book " }]);
+  assert.deepEqual({ ...result }, { success: true, booksAdded: 1 });
+  assert.deepEqual(rows, [["Book", "Author", "Kindle"]]);
+  assert.deepEqual(events, ["lookup Book", "lock", "write", "flush", "release"]);
+  assert.match(logs[0], /added=1, duplicates=1, concurrent=0/);
+});
+
+test("partial conflict only appends the remaining title", () => {
+  const { run, rows, logs } = setup([], data => data.push(["Book", "A", "Kindle"]));
+  assert.deepEqual(run("Book", "Book 2"), { success: true, booksAdded: 1 });
+  assert.deepEqual(rows, [["Book", "A", "Kindle"], ["Book 2", "Author", "Kindle"]]);
+  assert.match(logs[0], /added=1, duplicates=0, concurrent=1/);
+});
+
+for (const stage of ["write", "flush"]) {
+  test(`releases the lock if ${stage} fails`, () => {
+    const { run, events } = setup([], undefined, stage);
+    assert.deepEqual(run("Book"), {
+      success: false,
+      error: `${stage} failed`,
+      booksAdded: 0,
+    });
+    assert.equal(events.at(-1), "release");
+  });
+}

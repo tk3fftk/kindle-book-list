@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "description": "Extract Kindle book list from Gmail and Sheets using Google Apps Script",
   "scripts": {
+    "test": "node --test",
     "login": "clasp login",
     "logout": "clasp logout",
     "create": "clasp create --type standalone --title kindle_book_from_gmail",

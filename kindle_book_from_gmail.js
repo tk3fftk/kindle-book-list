@@ -496,8 +496,7 @@ function normalizeBookKey(value) {
   return String(value).trim().toLowerCase();
 }
 
-function removeDuplicates(books) {
-  const seen = new Set();
+function removeDuplicates(books, seen = new Set()) {
   const uniqueBooks = [];
 
   for (const book of books) {
@@ -517,6 +516,7 @@ function getKindleTitles(sheet) {
   const lastRow = sheet.getLastRow();
   if (!lastRow) return titles;
 
+  // Headerless sheets can contain a book in row 1. A format header won't match Kindle.
   const rows = sheet.getRange(1, 1, lastRow, 3).getValues();
   for (const [title, , format] of rows) {
     if (normalizeBookKey(format) === "kindle") {
@@ -544,23 +544,31 @@ function appendToSpreadsheet(books) {
     }
 
     // Keep author lookups outside the lock.
-    const existing = getKindleTitles(sheet);
-    const candidates = books
-      .filter(({ title }) => !existing.has(normalizeBookKey(title)))
-      .map(({ title }) => [title, fetchAuthorFromLLM(title), "Kindle"]);
-    if (!candidates.length) return { success: true, booksAdded: 0 };
+    const candidates = removeDuplicates(books, getKindleTitles(sheet)).map(
+      ({ title }) => [title, fetchAuthorFromLLM(title), "Kindle"]
+    );
+    function summary(booksAdded) {
+      Logger.log(
+        `Spreadsheet: added=${booksAdded}, duplicates=${books.length - candidates.length}, ` +
+        `concurrent=${candidates.length - booksAdded}`
+      );
+      return { success: true, booksAdded };
+    }
+    if (!candidates.length) return summary(0);
 
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
       // Another execution may have added books during the lookups.
       const latest = getKindleTitles(sheet);
-      const rows = candidates.filter(([title]) => !latest.has(normalizeBookKey(title)));
+      const rows = candidates.filter(
+        ([title]) => !latest.has(normalizeBookKey(title))
+      );
       if (rows.length) {
         sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
         SpreadsheetApp.flush();
       }
-      return { success: true, booksAdded: rows.length };
+      return summary(rows.length);
     } finally {
       lock.releaseLock();
     }
