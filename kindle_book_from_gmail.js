@@ -47,9 +47,19 @@ const CONFIG = {
 
 const UNKNOWN_AUTHOR = "To be update";
 
+// Only known imprints are safe to remove. Parentheses can also identify an edition.
+const KINDLE_IMPRINTS = new Set([
+  "少年サンデーコミックス", "ジャンプコミックス", "週刊少年マガジンコミックス",
+  "角川文庫", "新潮文庫", "文春文庫", "講談社文庫", "岩波文庫", "岩波新書",
+]);
+
 // NDL stores volume numbers separately, e.g. "VOL.1" for "（１）".
 function splitBookTitle(title) {
-  const text = title.normalize("NFKC").trim();
+  let text = title.normalize("NFKC").trim();
+  const label = text.match(/\(([^()]+)\)$/);
+  if (label && label.index && KINDLE_IMPRINTS.has(label[1].trim())) {
+    text = text.slice(0, label.index).trim();
+  }
   const match = text.match(/(?:\((\d+)\)|第(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
   if (!match || !match.index) return { title: text, volume: "" };
   return {
@@ -58,11 +68,25 @@ function splitBookTitle(title) {
   };
 }
 
-function normalizeNdlAuthor(name) {
+function normalizeNdlAuthor(name, credit) {
   // Authority headings include dates and a comma between Japanese name parts.
-  return name.normalize("NFKC").trim()
-    .replace(/,\s*\d{4}\s*[-–]\s*\d{0,4}$/, "")
-    .replace(/([一-龠ぁ-んァ-ヶ]),\s*(?=[一-龠ぁ-んァ-ヶ])/g, "$1");
+  const display = name.normalize("NFKC").trim()
+    .replace(/,\s*\d{4}\s*[-–]\s*\d{0,4}$/, "");
+  const parts = display.split(/,\s*/);
+  const japanese = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー・]+$/u;
+  if (parts.length !== 2 || !parts.every((part) => japanese.test(part))) return display;
+  const katakana = parts.every((part) => /^[\p{Script=Katakana}ー・]+$/u.test(part));
+  // Prefer an explicit spelling such as "アベツカサ 作画" in the credit.
+  const joined = parts.join("");
+  if (!katakana || credit.includes(joined)) return joined;
+  return parts.join("・");
+}
+
+function hasNonAuthorCredit(credit) {
+  const roles = credit.split(/[\s,、;・\/\[\]()【】]+/);
+  return roles.some((role) =>
+    /^(?:翻訳|共訳|編訳|監訳|訳|編|共編|編著|編集|監修|解説)$/.test(role)
+  );
 }
 
 function selectNdlAuthor(book, records) {
@@ -77,10 +101,11 @@ function selectNdlAuthor(book, records) {
     if (volume && parsed.volume && volume !== parsed.volume) continue;
 
     // dc:creator also includes contributors. Avoid crediting translators/editors.
-    if (/\s(?:翻訳|訳|監訳|編|編集|監修|解説)(?:,|$)/.test(record.credit)) {
+    const credit = record.credit.normalize("NFKC");
+    if (hasNonAuthorCredit(credit)) {
       return UNKNOWN_AUTHOR;
     }
-    const names = record.creators.map(normalizeNdlAuthor);
+    const names = record.creators.map((name) => normalizeNdlAuthor(name, credit));
     if (!names.length || names.some((name) => !name || name.startsWith("="))) {
       return UNKNOWN_AUTHOR;
     }

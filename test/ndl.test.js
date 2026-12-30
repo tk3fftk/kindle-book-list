@@ -89,6 +89,44 @@ test("matches the specific volume and preserves both creators", () => {
   assert.equal(new URL(requests[0]).searchParams.get("title"), comic.title);
 });
 
+test("removes the label before matching the volume but writes the original title", () => {
+  const title = "葬送のフリーレン（１） (少年サンデーコミックス)";
+  const { context, requests, writes } = setup(rss([{ ...comic, volume: "2" }, comic]));
+  context.appendToSpreadsheet([{ title }]);
+  assert.equal(new URL(requests[0]).searchParams.get("title"), comic.title);
+  assert.deepEqual(writes[0].rows, [[title, "山田鐘人, アベツカサ", "Kindle"]]);
+});
+
+test("only strips known trailing labels", () => {
+  const suffixes = ["（上）", "（増補改訂版）", "（副題）", "（未知の文庫）"];
+  const { lookup, requests } = setup(rss([novel]), ...suffixes.map(() => rss([novel])));
+  assert.equal(lookup("コンビニ人間（文春文庫）"), "村田沙耶香");
+  for (const suffix of suffixes) {
+    const title = novel.title + suffix;
+    assert.equal(lookup(title), unknown);
+    assert.equal(new URL(requests.at(-1)).searchParams.get("title"), title.normalize("NFKC"));
+  }
+});
+
+for (const role of ["共訳", "編訳", "[訳]", "訳・解説", "編著", "［監訳］", "共編"]) {
+  test("skips ambiguous contributor role " + role, () => {
+    const record = { ...novel, credit: "A 著,B " + role, creators: ["A", "B"] };
+    assert.equal(setup(rss([record])).lookup(novel.title), unknown);
+  });
+}
+
+for (const [creator, expected] of [
+  ["ミラー, 太郎", "ミラー太郎"],
+  ["宮﨑, 駿", "宮﨑駿"],
+  ["オーウェル, ジョージ, 1903-1950", "オーウェル・ジョージ"],
+  ["Orwell, George", "Orwell, George"],
+]) {
+  test("formats " + creator, () => {
+    const record = { ...novel, creators: [creator], credit: creator + " 著" };
+    assert.equal(setup(rss([record])).lookup(novel.title), expected);
+  });
+}
+
 for (const [reason, doc] of [
   ["conflicting author", rss([novel, { ...novel, creators: ["別人"] }])],
   ["same name with different dates", rss([novel, { ...novel, creators: ["村田, 沙耶香, 1900-"] }])],

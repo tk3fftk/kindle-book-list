@@ -231,7 +231,9 @@ This tool:
 
 ## 🚀 Deploying Google Apps Script (kindle_book_from_gmail.js)
 
-`kindle_book_from_gmail.js` extracts Kindle books from Gmail purchase receipts into Google Sheets. You can deploy it to Google Apps Script using `clasp`:
+`kindle_book_from_gmail.js` extracts Kindle books from Gmail purchase receipts into Google Sheets. You can deploy it to Google Apps Script using `clasp`.
+
+By default, the Google Apps Script sends book titles to the [National Diet Library Search API](https://ndlsearch.ndl.go.jp/help/api/) to look up authors for new rows. Set `FETCH_AUTHOR` to `false` before deployment to disable these requests. The browser script does not use this API.
 
 See [DEPLOYMENT_GAS.md](DEPLOYMENT_GAS.md) for step-by-step instructions.
 

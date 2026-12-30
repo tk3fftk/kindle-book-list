@@ -219,6 +219,8 @@ copyMergedCSV()   // 結合済みデータをコピー
 
 Gmailの注文メールからKindle本を抽出してGoogleスプレッドシートに保存する `kindle_book_from_gmail.js` は、`clasp` を使ってローカルから Google Apps Script にデプロイできます。
 
+GAS版では、既定で新規行の追加時に書名を[国立国会図書館サーチ（NDL Search）のAPI](https://ndlsearch.ndl.go.jp/help/api/)に送信し、著者名を検索します。書名を送信しない場合は、デプロイ前に `FETCH_AUTHOR` を `false` にしてください。ブラウザ版はこのAPIを使用しません。
+
 詳細な手順については [DEPLOYMENT_GAS.md](DEPLOYMENT_GAS.md) を参照してください。
 
 ```bash
