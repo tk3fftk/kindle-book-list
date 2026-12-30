@@ -41,62 +41,88 @@ const CONFIG = {
   SPREADSHEET_ID: getFromScriptProperties("SPREADSHEET_ID"),
   SHEET_ID: getFromScriptProperties("SHEET_ID"),
 
-  // Obtain book author feature
-  FETCH_AUTHOR: false,
-  LLM_API_URL: getFromScriptProperties("LLM_API_URL"),
-  LLM_API_KEY: getFromScriptProperties("LLM_API_KEY"),
-  LLM_MODEL: getFromScriptProperties("LLM_MODEL"),
+  // Send new book titles to NDL Search to look up authors.
+  FETCH_AUTHOR: true,
 };
 
-const llm_headers = {
-  Authorization: `Bearer ${CONFIG.LLM_API_KEY}`,
-  "Content-Type": "application/json",
-};
+const UNKNOWN_AUTHOR = "To be update";
 
-const llm_payload = {
-  model: CONFIG.LLM_MODEL,
-  messages: [
-    {
-      role: "user",
-      content:
-        "Instruction: Identify the authors of the following book and output them in the specified format.\nBook Title: <booktitle></booktitle>\nOutput Format (Strict, no source): author1, author2, author3..",
-    },
-  ],
-};
+// NDL stores volume numbers separately, e.g. "VOL.1" for "（１）".
+function splitBookTitle(title) {
+  const text = title.normalize("NFKC").trim();
+  const match = text.match(/(?:\((\d+)\)|第(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
+  if (!match || !match.index) return { title: text, volume: "" };
+  return {
+    title: text.slice(0, match.index).trim(),
+    volume: match[1] || match[2] || match[3],
+  };
+}
 
-function fetchAuthorFromLLM(bookTitle) {
-  if (!CONFIG.FETCH_AUTHOR) {
-    return "To be update";
-  }
+function normalizeNdlAuthor(name) {
+  // Authority headings include dates and a comma between Japanese name parts.
+  return name.normalize("NFKC").trim()
+    .replace(/,\s*\d{4}\s*[-–]\s*\d{0,4}$/, "")
+    .replace(/([一-龠ぁ-んァ-ヶ]),\s*(?=[一-龠ぁ-んァ-ヶ])/g, "$1");
+}
 
-  try {
-    const payload = JSON.parse(JSON.stringify(llm_payload));
-    payload.messages[0].content = payload.messages[0].content.replace(
-      "<booktitle></booktitle>",
-      `<booktitle>${bookTitle}</booktitle>`
-    );
+function selectNdlAuthor(book, records) {
+  const compact = (s) => s.replace(/\s+/g, "");
+  const candidates = new Map();
+  for (const record of records) {
+    const parsed = splitBookTitle(record.title);
+    const volume = record.volume.normalize("NFKC").trim()
+      .replace(/^(?:vol\.?\s*|第)?(\d+)巻?$/i, "$1");
+    if (compact(parsed.title) !== compact(book.title)) continue;
+    if ((volume || parsed.volume) !== book.volume) continue;
+    if (volume && parsed.volume && volume !== parsed.volume) continue;
 
-    const response = UrlFetchApp.fetch(CONFIG.LLM_API_URL, {
-      method: "post",
-      headers: llm_headers,
-      payload: JSON.stringify(payload),
-      muteHttpExceptions: true,
-    });
-
-    if (response.getResponseCode() === 200) {
-      const json = JSON.parse(response.getContentText());
-      const author = json.choices[0].message.content.trim();
-      Logger.log(`🖋️ Fetched author: ${author}`);
-      return author;
-    } else {
-      Logger.log(
-        `⚠️ LLM API error: ${response.getResponseCode()} - ${response.getContentText()}`
-      );
-      return "To be update";
+    // dc:creator also includes contributors. Avoid crediting translators/editors.
+    if (/\s(?:翻訳|訳|監訳|編|編集|監修|解説)(?:,|$)/.test(record.credit)) {
+      return UNKNOWN_AUTHOR;
     }
+    const names = record.creators.map(normalizeNdlAuthor);
+    if (!names.length || names.some((name) => !name || name.startsWith("="))) {
+      return UNKNOWN_AUTHOR;
+    }
+    // Keep authority dates for disambiguation, but omit them in the sheet.
+    const identity = record.creators.map((name) => name.normalize("NFKC").trim());
+    candidates.set(JSON.stringify(identity), names.join(", "));
+  }
+  return candidates.size === 1 ? candidates.values().next().value : UNKNOWN_AUTHOR;
+}
+
+function parseNdlRecords(xml) {
+  const dc = XmlService.getNamespace("http://purl.org/dc/elements/1.1/");
+  const ndl = XmlService.getNamespace("http://ndl.go.jp/dcndl/terms/");
+  const search = XmlService.getNamespace("http://a9.com/-/spec/opensearchrss/1.0/");
+  const channel = XmlService.parse(xml).getRootElement().getChild("channel");
+  const items = channel.getChildren("item");
+  // A truncated result could hide a conflicting author.
+  if (Number(channel.getChildText("totalResults", search)) !== items.length) return [];
+  return items.map((item) => ({
+    title: item.getChildText("title", dc) || item.getChildText("title") || "",
+    volume: item.getChildText("volume", ndl) || "",
+    credit: item.getChildText("author") || "",
+    creators: item.getChildren("creator", dc).map((node) => node.getText()),
+  }));
+}
+
+function fetchAuthorFromNdl(bookTitle) {
+  if (!CONFIG.FETCH_AUTHOR) return UNKNOWN_AUTHOR;
+  try {
+    const book = splitBookTitle(bookTitle);
+    if (!book.title) return UNKNOWN_AUTHOR;
+    const url = "https://ndlsearch.ndl.go.jp/api/opensearch" +
+      "?dpid=iss-ndl-opac&mediatype=books&cnt=200&title=" + encodeURIComponent(book.title);
+    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (response.getResponseCode() !== 200) {
+      Logger.log("NDL Search HTTP " + response.getResponseCode());
+      return UNKNOWN_AUTHOR;
+    }
+    return selectNdlAuthor(book, parseNdlRecords(response.getContentText()));
   } catch (error) {
-    Logger.log(`⚠️ LLM fetch error: ${error.message}`);
-    return "To be update";
+    Logger.log("NDL Search lookup failed: " + error.name);
+    return UNKNOWN_AUTHOR;
   }
 }
 
@@ -532,7 +558,7 @@ function appendToSpreadsheet(books) {
 
     // Prepare data rows: [Title, Author, Format]
     const rows = books.map((book) => {
-      const author = fetchAuthorFromLLM(book.title);
+      const author = fetchAuthorFromNdl(book.title);
       return [book.title, author, "Kindle"];
     });
 
