@@ -543,15 +543,15 @@ function extractFromPlainText(body) {
   return books;
 }
 
-/**
- * Remove duplicate books based on title
- */
-function removeDuplicates(books) {
-  const seen = new Set();
+function normalizeBookKey(value) {
+  return String(value).trim().toLowerCase();
+}
+
+function removeDuplicates(books, seen = new Set()) {
   const uniqueBooks = [];
 
   for (const book of books) {
-    const key = book.title.toLowerCase();
+    const key = normalizeBookKey(book.title);
 
     if (!seen.has(key)) {
       seen.add(key);
@@ -560,6 +560,21 @@ function removeDuplicates(books) {
   }
 
   return uniqueBooks;
+}
+
+function getKindleTitles(sheet) {
+  const titles = new Set();
+  const lastRow = sheet.getLastRow();
+  if (!lastRow) return titles;
+
+  // Headerless sheets can contain a book in row 1. A format header won't match Kindle.
+  const rows = sheet.getRange(1, 1, lastRow, 3).getValues();
+  for (const [title, , format] of rows) {
+    if (normalizeBookKey(format) === "kindle") {
+      titles.add(normalizeBookKey(title));
+    }
+  }
+  return titles;
 }
 
 /**
@@ -572,8 +587,6 @@ function appendToSpreadsheet(books) {
   }
 
   try {
-    Logger.log(`📊 Appending ${books.length} books to spreadsheet...`);
-
     const spreadsheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
     const sheet = spreadsheet.getSheetById(CONFIG.SHEET_ID);
 
@@ -581,17 +594,35 @@ function appendToSpreadsheet(books) {
       throw new Error(`Sheet with ID ${CONFIG.SHEET_ID} not found`);
     }
 
-    // Prepare data rows: [Title, Author, Format]
-    const rows = books.map((book) => {
-      const author = fetchAuthorFromNdl(book.title);
-      return [book.title, author, "Kindle"];
-    });
+    // Keep author lookups outside the lock.
+    const candidates = removeDuplicates(books, getKindleTitles(sheet)).map(
+      ({ title }) => [title, fetchAuthorFromNdl(title), "Kindle"]
+    );
+    function summary(booksAdded) {
+      Logger.log(
+        `Spreadsheet: added=${booksAdded}, duplicates=${books.length - candidates.length}, ` +
+        `concurrent=${candidates.length - booksAdded}`
+      );
+      return { success: true, booksAdded };
+    }
+    if (!candidates.length) return summary(0);
 
-    // Append to sheet
-    sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
-
-    Logger.log(`✅ Successfully appended ${books.length} books to spreadsheet`);
-    return { success: true, booksAdded: books.length };
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      // Another execution may have added books during the lookups.
+      const latest = getKindleTitles(sheet);
+      const rows = candidates.filter(
+        ([title]) => !latest.has(normalizeBookKey(title))
+      );
+      if (rows.length) {
+        sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 3).setValues(rows);
+        SpreadsheetApp.flush();
+      }
+      return summary(rows.length);
+    } finally {
+      lock.releaseLock();
+    }
   } catch (error) {
     Logger.log(`❌ Error appending to spreadsheet: ${error.message}`);
     return { success: false, error: error.message, booksAdded: 0 };

@@ -42,9 +42,11 @@ function rss(records, total = records.length) {
 function setup(...responses) {
   const requests = [];
   const writes = [];
+  const existing = Array.from({ length: 8 }, (_, i) => [`Book ${i}`, "Author", "Kindle"]);
   const sheet = {
-    getLastRow: () => 8,
+    getLastRow: () => existing.length,
     getRange: (...range) => ({
+      getValues: () => existing,
       setValues: (rows) => writes.push({ range, rows: structuredClone(rows) }),
     }),
   };
@@ -53,7 +55,8 @@ function setup(...responses) {
     PropertiesService: { getScriptProperties: () => ({
       getProperty: (key) => ({ SPREADSHEET_ID: "id", SHEET_ID: "1" })[key],
     }) },
-    SpreadsheetApp: { openById: () => ({ getSheetById: () => sheet }) },
+    SpreadsheetApp: { openById: () => ({ getSheetById: () => sheet }), flush() {} },
+    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     XmlService: {
       getNamespace: (uri) => uri,
       parse(doc) {
@@ -145,6 +148,14 @@ test("disabled lookup never contacts NDL", () => {
   vm.runInContext("CONFIG.FETCH_AUTHOR = false", context);
   assert.equal(lookup(novel.title), unknown);
   assert.equal(requests.length, 0);
+});
+
+test("only requests NDL data for new Kindle titles", () => {
+  const { context, requests, writes } = setup(rss([novel]));
+  context.appendToSpreadsheet([{ title: "Book 0" }, { title: novel.title }]);
+  assert.equal(requests.length, 1);
+  assert.equal(new URL(requests[0]).searchParams.get("title"), novel.title);
+  assert.deepEqual(writes[0].rows, [[novel.title, "村田沙耶香", "Kindle"]]);
 });
 
 test("appends after existing rows and continues after individual failures", () => {
