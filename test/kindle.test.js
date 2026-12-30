@@ -47,7 +47,7 @@ function setup(rows = [], onLock = () => {}, failAt) {
     },
   };
   vm.runInNewContext(source, context);
-  context.fetchAuthorFromLLM = title => {
+  context.fetchAuthorFromNdl = title => {
     events.push("lookup " + title);
     return "Author";
   };
