@@ -77,8 +77,94 @@ function setup(...responses) {
     },
   });
   vm.runInContext(source, context);
-  return { context, requests, writes, lookup: context.fetchAuthorFromNdl };
+  return { context, requests, writes, sheet, lookup: context.fetchAuthorFromNdl };
 }
+
+function retrySetup(rows, ...responses) {
+  const fixture = setup(...responses);
+  const properties = new Map();
+  fixture.context.PropertiesService.getScriptProperties = () => ({
+    getProperty: key => properties.get(key),
+    setProperty: (key, value) => properties.set(key, value),
+    deleteProperty: key => properties.delete(key),
+  });
+  fixture.sheet.getLastRow = () => rows.length;
+  fixture.sheet.getRange = (row, column, count) => ({
+    getValues: () => rows.slice(row - 1, row - 1 + count).map(r => r.slice(0, 3)),
+    getFormulas: () => rows.slice(row - 1, row - 1 + count).map(r => ["", r[3] || "", ""]),
+    setValue(value) {
+      fixture.writes.push([row, column, value]);
+      rows[row - 1][column - 1] = value;
+    },
+  });
+  return fixture;
+}
+
+test("retries only literal Kindle placeholders, sharing lookups across duplicate rows", () => {
+  const { context, requests, writes } = retrySetup([
+    [novel.title, unknown, "Kindle"],
+    ["Other", unknown, "Paper"],
+    ["Manual", "Author", "Kindle"],
+    ["Blank", "", "Kindle"],
+    ["  ", unknown, "Kindle"],
+    ["Formula", unknown, "Kindle", "=A1"],
+    [novel.title, unknown, " kindle "],
+  ], rss([novel]));
+  assert.equal(context.retryMissingAuthors(), 2);
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, [[1, 2, "村田沙耶香"], [7, 2, "村田沙耶香"]]);
+});
+
+test("keeps failed lookups for later and continues with the next title", () => {
+  const { context, writes } = retrySetup([
+    ["Missing", unknown, "Kindle"], [novel.title, unknown, "Kindle"],
+  ], 503, rss([novel]));
+  assert.equal(context.retryMissingAuthors(), 1);
+  assert.deepEqual(writes, [[2, 2, "村田沙耶香"]]);
+});
+
+test("resumes after an unresolved title, handles numeric titles and resets at the end", () => {
+  const { context, writes, requests } = retrySetup([
+    ["Missing", unknown, "Kindle"], [1984, unknown, "Kindle"],
+  ], rss([]), rss([{ ...novel, title: "1984" }]), rss([]));
+  let now = 0;
+  context.Date = { now: () => now };
+  const fetch = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = url => {
+    now += 300000;
+    return fetch(url);
+  };
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.equal(requests.length, 1);
+  assert.equal(context.retryMissingAuthors(), 1);
+  assert.deepEqual(writes, [[2, 2, "村田沙耶香"]]);
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.deepEqual(queries(requests), ["Missing", "1984", "Missing"]);
+});
+
+test("preserves edits made while looking up an author", () => {
+  const rows = [[novel.title, unknown, "Kindle"]];
+  const { context, writes } = retrySetup(rows, rss([novel]));
+  const fetch = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = url => {
+    rows[0][1] = "Manual";
+    return fetch(url);
+  };
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.deepEqual(writes, []);
+});
+
+test("skips retries on empty sheets or when lookup is disabled", () => {
+  const rows = [];
+  const { context, requests, writes } = retrySetup(rows);
+  assert.equal(context.retryMissingAuthors(), 0);
+  rows.push([novel.title, unknown, "Kindle"]);
+  vm.runInContext("CONFIG.FETCH_AUTHOR = false", context);
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(writes, []);
+});
 
 test("uses only sheet properties and accepts consistent editions", () => {
   const { lookup, requests } = setup(rss([novel, novel]));
@@ -111,9 +197,9 @@ test("only strips known trailing labels", () => {
   }
 });
 
-for (const role of ["共訳", "編訳", "[訳]", "訳・解説", "編著", "［監訳］", "共編"]) {
+for (const role of ["共訳", "編訳", "[訳]", "訳・解説", "編著", "［監訳］", "共編", "訳者", "編者", "B訳", "B編著"]) {
   test("skips ambiguous contributor role " + role, () => {
-    const record = { ...novel, credit: "A 著,B " + role, creators: ["A", "B"] };
+    const record = { ...novel, credit: "A 著," + (role.startsWith("B") ? role : "B " + role), creators: ["A", "B"] };
     assert.equal(setup(rss([record])).lookup(novel.title), unknown);
   });
 }
@@ -189,7 +275,7 @@ test("only removes one trailing label", () => {
 test("never assigns the main work's author to related works or special editions", () => {
   const main = { ...novel, title: "作品" };
   for (const name of ["外伝", "番外編", "公式ガイドブック", "ファンブック", "アンソロジーコミックス",
-    "画集", "小説", "愛蔵版コミックス", "English COMICS", "日本語版BOOKS"]) {
+    "画集", "小説", "スピンオフ", "短編集", "愛蔵版コミックス", "English COMICS", "日本語版BOOKS"]) {
     const title = "作品 (" + name + ")";
     const { context, requests, writes } = setup(rss([main]), rss([main]));
     context.appendToSpreadsheet([{ title }]);
