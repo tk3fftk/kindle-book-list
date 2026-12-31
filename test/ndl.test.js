@@ -24,7 +24,7 @@ function rss(records, total = records.length) {
   const ndl = "http://ndl.go.jp/dcndl/terms/";
   const search = "http://a9.com/-/spec/opensearchrss/1.0/";
   const channel = {
-    getChildText: (key, ns) => key === "totalResults" && ns === search ? String(total) : null,
+    getChildText: (key, ns) => key === "totalResults" && ns === search && total !== null ? String(total) : null,
     getChildren: (key) => key !== "item" ? [] : records.map((r) => ({
       getChildText(key, ns) {
         if (key === "title" && ns === dc) return r.title;
@@ -101,7 +101,7 @@ test("removes the label before matching the volume but writes the original title
 });
 
 test("only strips known trailing labels", () => {
-  const suffixes = ["（上）", "（増補改訂版）", "（副題）", "（未知の文庫）"];
+  const suffixes = ["（上）", "（増補改訂版）", "（副題）", "（未知の名称）"];
   const { lookup, requests } = setup(rss([novel]), ...suffixes.map(() => rss([novel])));
   assert.equal(lookup("コンビニ人間（文春文庫）"), "村田沙耶香");
   for (const suffix of suffixes) {
@@ -143,10 +143,78 @@ for (const [reason, doc] of [
   test("skips " + reason, () => assert.equal(setup(doc).lookup(novel.title), unknown));
 }
 
+test("encodes plus and writes the original title with the second volume's author", () => {
+  const title = "もやしもん＋（２） (アフタヌーンコミックス)";
+  const record = { title: "もやしもん+", volume: "2", creators: ["石川, 雅之"], credit: "石川雅之 著" };
+  const { context, requests, writes } = setup(rss([{ ...record, volume: "1", creators: ["別人"] }, record]));
+  context.appendToSpreadsheet([{ title }]);
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].endsWith(encodeURIComponent(record.title)));
+  assert.deepEqual(writes[0].rows, [[title, "石川雅之", "Kindle"]]);
+});
+
+function queries(requests) {
+  return requests.map(url => new URL(url).searchParams.get("title"));
+}
+
+test("recognizes imprint suffixes with or without spaces", () => {
+  for (const name of ["未知の文庫", "文庫JA", "文庫SF", "文庫NF", "文庫NV", "文庫nex", "新書",
+    "コミックス DIGITAL", "コミックスNEXT", "コミックス・エース", "コミックスエイジ", "COMICS", "COMIX", "BOOKS", "ブックス"]) {
+    const { lookup, requests } = setup(rss([novel]));
+    assert.equal(lookup(novel.title + "（" + name + "）"), "村田沙耶香", name);
+    assert.deepEqual(queries(requests), [novel.title]);
+  }
+});
+
+test("retries once and checks the recovered volume and credits", () => {
+  const second = { ...novel, title: "作品", volume: "VOL.2" };
+  for (const [records, expected] of [
+    [[second], "村田沙耶香"], [[{ ...second, volume: "1" }], unknown],
+    [[{ ...second, credit: "A 訳" }], unknown], [[], unknown],
+  ]) {
+    const { context, requests, writes } = setup(rss([novel]), rss(records));
+    const title = "作品（２） (未知の名称)";
+    context.appendToSpreadsheet([{ title }]);
+    assert.deepEqual(queries(requests), ["作品(2) (未知の名称)", "作品"]);
+    assert.deepEqual(writes[0].rows, [[title, expected, "Kindle"]]);
+  }
+});
+
+test("only removes one trailing label", () => {
+  const { lookup, requests } = setup(rss([]), rss([]));
+  assert.equal(lookup("作品 (副題) (未知の名称)"), unknown);
+  assert.deepEqual(queries(requests), ["作品 (副題) (未知の名称)", "作品 (副題)"]);
+});
+
+test("protects subtitles, editions and volumes", () => {
+  for (const suffix of ["（副題）", "(副題)", "　(副題)", " （副題）", " (上・下)", " (1-4)",
+    " (改)", " (改訂)", " (新装)", " (完全版)", " (改訂版)", " (English Edition)", " (第２巻)"]) {
+    const { lookup, requests } = setup(rss([]));
+    assert.equal(lookup("作品" + suffix), unknown);
+    assert.deepEqual(queries(requests), [("作品" + suffix).normalize("NFKC")]);
+  }
+});
+
+test("keeps first match and never retries inconclusive results", () => {
+  const title = "作品 (未知の名称)";
+  const match = { ...novel, title };
+  const first = rss([match]);
+  for (const response of [first, rss([match, { ...match, creators: ["別人"] }]),
+    rss([{ ...match, creators: [] }]), rss([{ ...match, credit: "A 著,B 訳" }]),
+    rss([], 1), rss([], ""), rss([], null), rss(Array(201).fill(novel)),
+    new Error("offline"), 503, "bad XML"]) {
+    const { lookup, requests } = setup(response);
+    assert.equal(lookup(title), response === first ? "村田沙耶香" : unknown);
+    assert.deepEqual(queries(requests), [title]);
+  }
+});
+
 test("disabled lookup never contacts NDL", () => {
-  const { context, lookup, requests } = setup();
+  const { context, lookup, requests, writes } = setup();
   vm.runInContext("CONFIG.FETCH_AUTHOR = false", context);
   assert.equal(lookup(novel.title), unknown);
+  context.appendToSpreadsheet([{ title: novel.title }]);
+  assert.deepEqual(writes[0].rows, [[novel.title, unknown, "Kindle"]]);
   assert.equal(requests.length, 0);
 });
 
