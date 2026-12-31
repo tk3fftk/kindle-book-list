@@ -47,7 +47,7 @@ const CONFIG = {
 
 const UNKNOWN_AUTHOR = "To be update";
 
-// Only known imprints are safe to remove. Parentheses can also identify an edition.
+// Remove at most one imprint, and only for NDL lookup.
 const KINDLE_IMPRINTS = new Set([
   "少年サンデーコミックス", "ジャンプコミックス", "週刊少年マガジンコミックス",
   "角川文庫", "新潮文庫", "文春文庫", "講談社文庫", "岩波文庫", "岩波新書",
@@ -55,12 +55,31 @@ const KINDLE_IMPRINTS = new Set([
 
 // NDL stores volume numbers separately, e.g. "VOL.1" for "（１）".
 function splitBookTitle(title) {
-  let text = title.normalize("NFKC").trim();
+  const spacedLabel = / \([^()（）]+\)$/.test(title.trim());
+  const text = title.normalize("NFKC").trim();
   const label = text.match(/\(([^()]+)\)$/);
-  if (label && label.index && KINDLE_IMPRINTS.has(label[1].trim())) {
-    text = text.slice(0, label.index).trim();
+  if (label && label.index) {
+    const name = label[1].trim();
+    // A related work or edition can itself end in an imprint-like suffix.
+    const relatedWork = /外伝|番外編|ガイド|ファンブック|アンソロジー|画集|小説/;
+    const editionMarker = /(?:^|[^出])版|語(?:$|コミックス|文庫|新書|ブックス|\s*(?:COMICS|COMIX|BOOKS)$)|^(?:改|新装|完全)|\b(?:edition|english|japanese)\b/i;
+    if (relatedWork.test(name) || editionMarker.test(name)) return splitVolume(text);
+
+    const base = text.slice(0, label.index).trim();
+    const imprint = /(?:文庫(?:\s*(?:JA|SF|NF|NV|nex))?|新書|(?:コミックス|COMICS)(?:[\s・]*(?:DIGITAL|NEXT|エース|エイジ))?|COMIX|BOOKS|ブックス)$/i;
+    if (KINDLE_IMPRINTS.has(name) || imprint.test(name)) return splitVolume(base);
+
+    // Never discard volume markers on retry.
+    const volumeMarker = /[\d巻]|^(?:第|vol\.?|前編|後編)|^[上中下・、,\/一二三四五六七八九十百\s〜~-]+$/i;
+    if (spacedLabel && name && !volumeMarker.test(name)) {
+      return { ...splitVolume(text), retry: splitVolume(base) };
+    }
   }
-  const match = text.match(/(?:\((\d+)\)|第(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
+  return splitVolume(text);
+}
+
+function splitVolume(text) {
+  const match = text.match(/(?:\((\d+)\)|第?(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
   if (!match || !match.index) return { title: text, volume: "" };
   return {
     title: text.slice(0, match.index).trim(),
@@ -113,6 +132,8 @@ function selectNdlAuthor(book, records) {
     const identity = record.creators.map((name) => name.normalize("NFKC").trim());
     candidates.set(JSON.stringify(identity), names.join(", "));
   }
+  // Only a complete result with no matching title and volume permits a retry.
+  if (!candidates.size) return null;
   return candidates.size === 1 ? candidates.values().next().value : UNKNOWN_AUTHOR;
 }
 
@@ -123,7 +144,10 @@ function parseNdlRecords(xml) {
   const channel = XmlService.parse(xml).getRootElement().getChild("channel");
   const items = channel.getChildren("item");
   // A truncated result could hide a conflicting author.
-  if (Number(channel.getChildText("totalResults", search)) !== items.length) return [];
+  const total = (channel.getChildText("totalResults", search) || "").trim();
+  if (!/^\d+$/.test(total) || Number(total) !== items.length || items.length > 200) {
+    throw new Error("Incomplete NDL results");
+  }
   return items.map((item) => ({
     title: item.getChildText("title", dc) || item.getChildText("title") || "",
     volume: item.getChildText("volume", ndl) || "",
@@ -132,19 +156,27 @@ function parseNdlRecords(xml) {
   }));
 }
 
+function lookupNdlAuthor(book) {
+  const url = "https://ndlsearch.ndl.go.jp/api/opensearch" +
+    "?dpid=iss-ndl-opac&mediatype=books&cnt=200&title=" + encodeURIComponent(book.title);
+  const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  if (response.getResponseCode() !== 200) {
+    Logger.log("NDL Search HTTP " + response.getResponseCode());
+    return UNKNOWN_AUTHOR;
+  }
+  return selectNdlAuthor(book, parseNdlRecords(response.getContentText()));
+}
+
 function fetchAuthorFromNdl(bookTitle) {
   if (!CONFIG.FETCH_AUTHOR) return UNKNOWN_AUTHOR;
   try {
     const book = splitBookTitle(bookTitle);
     if (!book.title) return UNKNOWN_AUTHOR;
-    const url = "https://ndlsearch.ndl.go.jp/api/opensearch" +
-      "?dpid=iss-ndl-opac&mediatype=books&cnt=200&title=" + encodeURIComponent(book.title);
-    const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-    if (response.getResponseCode() !== 200) {
-      Logger.log("NDL Search HTTP " + response.getResponseCode());
-      return UNKNOWN_AUTHOR;
-    }
-    return selectNdlAuthor(book, parseNdlRecords(response.getContentText()));
+    const author = lookupNdlAuthor(book);
+    if (author !== null) return author;
+    const retry = book.retry;
+    if (!retry || !retry.title || retry.title === book.title) return UNKNOWN_AUTHOR;
+    return lookupNdlAuthor(retry) || UNKNOWN_AUTHOR;
   } catch (error) {
     Logger.log("NDL Search lookup failed: " + error.name);
     return UNKNOWN_AUTHOR;
