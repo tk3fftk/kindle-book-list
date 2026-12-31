@@ -235,6 +235,8 @@ This tool:
 
 By default, the Google Apps Script sends book titles to the [National Diet Library Search API](https://ndlsearch.ndl.go.jp/help/api/) to look up authors for new rows. Set `FETCH_AUTHOR` to `false` before deployment to disable these requests. The browser script does not use this API.
 
+Run `retryMissingAuthors()` manually in Apps Script to look up existing Kindle rows marked `To be update` using the same API. Only confirmed matches replace the placeholder. Formula cells are skipped. If the run pauses after about five minutes, run it again to resume from the saved row. Setting `FETCH_AUTHOR` to `false` also disables retries.
+
 See [DEPLOYMENT_GAS.md](DEPLOYMENT_GAS.md) for step-by-step instructions.
 
 ```bash

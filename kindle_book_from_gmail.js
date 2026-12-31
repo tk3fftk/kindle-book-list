@@ -61,7 +61,7 @@ function splitBookTitle(title) {
   if (label && label.index) {
     const name = label[1].trim();
     // A related work or edition can itself end in an imprint-like suffix.
-    const relatedWork = /外伝|番外編|ガイド|ファンブック|アンソロジー|画集|小説/;
+    const relatedWork = /外伝|番外編|スピンオフ|短編集|ガイド|ファンブック|アンソロジー|画集|小説/;
     const editionMarker = /(?:^|[^出])版|語(?:$|コミックス|文庫|新書|ブックス|\s*(?:COMICS|COMIX|BOOKS)$)|^(?:改|新装|完全)|\b(?:edition|english|japanese)\b/i;
     if (relatedWork.test(name) || editionMarker.test(name)) return splitVolume(text);
 
@@ -104,7 +104,7 @@ function normalizeNdlAuthor(name, credit) {
 function hasNonAuthorCredit(credit) {
   const roles = credit.split(/[\s,、;・\/\[\]()【】]+/);
   return roles.some((role) =>
-    /^(?:翻訳|共訳|編訳|監訳|訳|編|共編|編著|編集|監修|解説)$/.test(role)
+    /(?:訳|訳者|編|編者|編著|編集|監修|解説)$/.test(role)
   );
 }
 
@@ -595,6 +595,7 @@ function removeDuplicates(books, seen = new Set()) {
 }
 
 function retryMissingAuthors() {
+  const deadline = Date.now() + 5 * 60 * 1000;
   if (!CONFIG.FETCH_AUTHOR) {
     Logger.log("Author lookup disabled");
     return 0;
@@ -602,36 +603,51 @@ function retryMissingAuthors() {
   const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetById(CONFIG.SHEET_ID);
   if (!sheet) throw new Error(`Sheet with ID ${CONFIG.SHEET_ID} not found`);
   const lastRow = sheet.getLastRow();
-  if (!lastRow) return 0;
-
-  const range = sheet.getRange(1, 1, lastRow, 3);
+  const properties = PropertiesService.getScriptProperties();
+  const cursor = `AUTHOR_RETRY_ROW:${CONFIG.SPREADSHEET_ID}:${CONFIG.SHEET_ID}`;
+  if (!lastRow) {
+    properties.deleteProperty(cursor);
+    return 0;
+  }
+  const saved = Number(properties.getProperty(cursor));
+  const start = Number.isInteger(saved) && saved > 0 && saved <= lastRow ? saved : 1;
+  const range = sheet.getRange(start, 1, lastRow - start + 1, 3);
   const rows = range.getValues();
   const formulas = range.getFormulas();
   const authors = new Map();
   let updated = 0;
   for (const [index, [title, author, format]] of rows.entries()) {
+    const row = start + index;
+    if (Date.now() >= deadline) {
+      properties.setProperty(cursor, String(row));
+      Logger.log(`Updated ${updated} Kindle authors. Run retryMissingAuthors again from row ${row}.`);
+      return updated;
+    }
     if (author !== UNKNOWN_AUTHOR || formulas[index][1] ||
-        normalizeBookKey(format) !== "kindle" || typeof title !== "string" || !title.trim()) continue;
+        normalizeBookKey(format) !== "kindle") continue;
+    const query = typeof title === "number" ? String(title) : title;
+    if (typeof query !== "string" || !query.trim()) continue;
 
-    if (!authors.has(title)) authors.set(title, fetchAuthorFromNdl(title));
-    const found = authors.get(title);
+    if (!authors.has(query)) authors.set(query, fetchAuthorFromNdl(query));
+    const found = authors.get(query);
     if (found === UNKNOWN_AUTHOR) continue;
 
     // Recheck after the network call and save progress one cell at a time.
     const lock = LockService.getScriptLock();
     lock.waitLock(30000);
     try {
-      const current = sheet.getRange(index + 1, 1, 1, 3);
+      const current = sheet.getRange(row, 1, 1, 3);
       const [currentTitle, currentAuthor, currentFormat] = current.getValues()[0];
       if (currentTitle !== title || currentAuthor !== UNKNOWN_AUTHOR ||
           currentFormat !== format || current.getFormulas()[0][1]) continue;
-      sheet.getRange(index + 1, 2).setValue(found);
+      sheet.getRange(row, 2).setValue(found);
       SpreadsheetApp.flush();
       updated++;
     } finally {
       lock.releaseLock();
     }
   }
+  properties.deleteProperty(cursor);
   Logger.log(`Updated ${updated} Kindle authors`);
   return updated;
 }
