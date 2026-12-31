@@ -52,6 +52,7 @@ function setup(...responses) {
   };
   const context = vm.createContext({
     Logger: { log() {} },
+    Utilities: { sleep() {} },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: (key) => ({ SPREADSHEET_ID: "id", SHEET_ID: "1" })[key],
     }) },
@@ -70,8 +71,9 @@ function setup(...responses) {
         const response = responses.shift();
         if (response instanceof Error) throw response;
         return {
-          getResponseCode: () => typeof response === "number" ? response : 200,
-          getContentText: () => response,
+          getResponseCode: () => typeof response === "number" ? response : response?.status ?? 200,
+          getHeaders: () => response?.headers ?? {},
+          getContentText: () => response?.body ?? response,
         };
       },
     },
@@ -225,11 +227,57 @@ test("keeps first match and never retries inconclusive results", () => {
   for (const response of [first, rss([match, { ...match, creators: ["別人"] }]),
     rss([{ ...match, creators: [] }]), rss([{ ...match, credit: "A 著,B 訳" }]),
     rss([], 1), rss([], ""), rss([], null), rss(Array(201).fill(novel)),
-    new Error("offline"), 503, "bad XML"]) {
+    new Error("offline"), 404, { status: 503, headers: { "retry-after": "60" } }, "bad XML"]) {
     const { lookup, requests } = setup(response);
     assert.equal(lookup(title), response === first ? "村田沙耶香" : unknown);
     assert.deepEqual(queries(requests), [title]);
   }
+});
+
+test("manual probe reports a 503 without retries, cookies or sheet writes", () => {
+  const { context, requests, writes } = setup({ status: 503,
+    headers: { "Retry-After": "30", "Set-Cookie": "secret" },
+    body: "<h1>Service unavailable</h1>" });
+  const logs = [];
+  context.Logger.log = line => logs.push(line);
+  context.debugNdlSearch();
+  assert.deepEqual(queries(requests), ["もやしもん+"]);
+  assert.deepEqual(writes, []);
+  assert.match(logs.join(" "), /HTTP 503.*Retry-After.*30.*Service unavailable/);
+  assert.doesNotMatch(logs.join(" "), /secret/);
+});
+
+test("SRU probe logs the sample credit without updating the sheet", () => {
+  const root = {
+    getNamespace: () => "http://www.loc.gov/zing/srw/",
+    getChild: () => null,
+    getChildText: key => key === "numberOfRecords" ? "46" : null,
+    getChildren: () => [{
+      getChildText: (key, ns) => ({
+        "http://purl.org/dc/terms/title": "もやしもん+. 2",
+        "http://purl.org/dc/elements/1.1/creator": "石川雅之 著",
+      })[ns + key],
+    }],
+  };
+  const { context, requests, writes } = setup({ getRootElement: () => root });
+  const logs = [];
+  context.Logger.log = line => logs.push(line);
+  context.debugNdlSru();
+  assert.equal(requests.length, 1);
+  const url = new URL(requests[0]);
+  assert.equal(url.pathname, "/api/sru");
+  assert.equal(url.searchParams.get("query"), 'title="もやしもん+" AND dpid="iss-ndl-opac" AND mediatype="books"');
+  assert.match(logs.join(" "), /records=46.*credit=石川雅之 著/);
+  assert.deepEqual(writes, []);
+});
+
+test("retries the same URL once after a temporary 503", () => {
+  const { context, lookup, requests } = setup(503, rss([novel]));
+  const waits = [];
+  context.Utilities.sleep = ms => waits.push(ms);
+  assert.equal(lookup(novel.title), "村田沙耶香");
+  assert.deepEqual(waits, [2000]);
+  assert.deepEqual(requests, [requests[0], requests[0]]);
 });
 
 test("disabled lookup never contacts NDL", () => {
@@ -250,7 +298,7 @@ test("only requests NDL data for new Kindle titles", () => {
 });
 
 test("appends after existing rows and continues after individual failures", () => {
-  const { context, writes } = setup(new Error("offline"), 503, "bad XML", rss([novel]));
+  const { context, writes } = setup(new Error("offline"), 503, 503, "bad XML", rss([novel]));
   const titles = ["A", "B", "C", novel.title];
   const result = context.appendToSpreadsheet(titles.map((title) => ({ title })));
   assert.equal(result.booksAdded, 4);

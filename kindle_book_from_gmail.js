@@ -156,10 +156,95 @@ function parseNdlRecords(xml) {
   }));
 }
 
-function lookupNdlAuthor(book) {
-  const url = "https://ndlsearch.ndl.go.jp/api/opensearch" +
+function ndlSearchUrl(book) {
+  return "https://ndlsearch.ndl.go.jp/api/opensearch" +
     "?dpid=iss-ndl-opac&mediatype=books&cnt=200&title=" + encodeURIComponent(book.title);
+}
+
+// Manual probe with a fixed title. Never read mail or modify the sheet.
+function debugNdlSearch() {
+  runNdlProbe_(false);
+}
+
+function debugNdlSru() {
+  runNdlProbe_(true);
+}
+
+function runNdlProbe_(sru) {
+  if (!CONFIG.FETCH_AUTHOR) {
+    Logger.log("NDL Search disabled");
+    return;
+  }
+  const book = splitBookTitle("もやしもん＋（２） (アフタヌーンコミックス)");
+  const url = sru
+    ? "https://ndlsearch.ndl.go.jp/api/sru?operation=searchRetrieve&version=1.2" +
+      "&recordPacking=xml&recordSchema=dcndl&maximumRecords=200&query=" +
+      encodeURIComponent(`title="${book.title}" AND dpid="iss-ndl-opac" AND mediatype="books"`)
+    : ndlSearchUrl(book);
+  const start = Date.now();
+  Logger.log(new Date(start).toISOString() + " GET " + url);
   const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const status = response.getResponseCode();
+  const headers = response.getHeaders();
+  const details = {};
+  for (const key of Object.keys(headers)) {
+    if (/^(content-type|date|server|retry-after|via|x-cache|x-amz-cf-pop|x-request-id|cf-ray)$/i.test(key)) {
+      details[key] = headers[key];
+    }
+  }
+  Logger.log("NDL Search HTTP " + status + " (" + (Date.now() - start) + "ms) " + JSON.stringify(details));
+  const body = response.getContentText();
+  if (status === 200) {
+    try {
+      if (sru) {
+        logSruProbe_(body);
+        return;
+      }
+      const records = parseNdlRecords(body);
+      Logger.log("records=" + records.length + " author=" + (selectNdlAuthor(book, records) || UNKNOWN_AUTHOR));
+      return;
+    } catch (error) {
+      Logger.log("NDL response processing failed: " + error.message);
+    }
+  }
+  Logger.log("Body preview: " + body.slice(0, 4096).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 500));
+}
+
+// Check the known volume's DC-NDL display title and raw credit only.
+function logSruProbe_(body) {
+  const root = XmlService.parse(body).getRootElement();
+  const ns = root.getNamespace();
+  const diagnostics = root.getChild("diagnostics", ns);
+  if (diagnostics) throw new Error(diagnostics.getValue().slice(0, 300));
+  const total = root.getChildText("numberOfRecords", ns);
+  if (total === null) throw new Error("Missing SRU numberOfRecords");
+  Logger.log("SRU records=" + total);
+  const terms = XmlService.getNamespace("http://purl.org/dc/terms/");
+  const dc = XmlService.getNamespace("http://purl.org/dc/elements/1.1/");
+  function visit(node) {
+    if (node.getChildText("title", terms) === "もやしもん+. 2") {
+      Logger.log("もやしもん+. 2 credit=" + node.getChildText("creator", dc));
+      return true;
+    }
+    return node.getChildren().some(visit);
+  }
+  if (!visit(root)) Logger.log("SRU sample volume not found");
+}
+
+function lookupNdlAuthor(book) {
+  const url = ndlSearchUrl(book);
+  const fetchResults = () => UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  let response = fetchResults();
+  if (response.getResponseCode() === 503) {
+    const headers = response.getHeaders();
+    const retryAfter = Object.keys(headers).find((key) => key.toLowerCase() === "retry-after");
+    // Avoid long waits in Apps Script and never retry before the server permits.
+    if (!retryAfter || Number(headers[retryAfter]) <= 2) {
+      Logger.log("NDL Search HTTP 503, retrying once in 2s");
+      Utilities.sleep(2000);
+      response = fetchResults();
+    }
+  }
   if (response.getResponseCode() !== 200) {
     Logger.log("NDL Search HTTP " + response.getResponseCode());
     return UNKNOWN_AUTHOR;
