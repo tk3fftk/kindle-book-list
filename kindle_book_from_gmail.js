@@ -137,6 +137,44 @@ function selectNdlAuthor(book, records) {
   return candidates.size === 1 ? candidates.values().next().value : UNKNOWN_AUTHOR;
 }
 
+const AUTHOR_BUDGET_MS = 270000;
+
+function ndlSruUrl(book) {
+  const title = book.title.replace(/["\\]/g, "\\$&");
+  const query = `title="${title}" AND dpid="iss-ndl-opac" AND mediatype="books"`;
+  return "https://ndlsearch.ndl.go.jp/api/sru?operation=searchRetrieve&version=1.2" +
+    "&recordPacking=xml&recordSchema=dcndl&maximumRecords=200&query=" + encodeURIComponent(query);
+}
+
+function parseSruRecords(xml) {
+  const ns = XmlService.getNamespace("http://www.loc.gov/zing/srw/");
+  const rdf = XmlService.getNamespace("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
+  const dc = XmlService.getNamespace("http://purl.org/dc/elements/1.1/");
+  const terms = XmlService.getNamespace("http://purl.org/dc/terms/");
+  const ndl = XmlService.getNamespace("http://ndl.go.jp/dcndl/terms/");
+  const foaf = XmlService.getNamespace("http://xmlns.com/foaf/0.1/");
+  const root = XmlService.parse(xml).getRootElement();
+  const diagnostics = root.getChild("diagnostics", ns);
+  if (diagnostics) throw new Error(diagnostics.getValue().slice(0, 300));
+  const total = (root.getChildText("numberOfRecords", ns) || "").trim();
+  const records = root.getChild("records", ns)?.getChildren("record", ns) || [];
+  if (!/^\d+$/.test(total) || Number(total) !== records.length || records.length > 200) {
+    throw new Error("Incomplete SRU results");
+  }
+  return records.map(record => {
+    const bib = record.getChild("recordData", ns)?.getChild("RDF", rdf)?.getChild("BibResource", ndl);
+    const title = bib?.getChild("title", dc)?.getChild("Description", rdf)?.getChildText("value", rdf);
+    if (!title) throw new Error("Missing SRU title");
+    return {
+      title,
+      volume: bib.getChild("volume", ndl)?.getChild("Description", rdf)?.getChildText("value", rdf) || "",
+      credit: bib.getChildren("creator", dc).map(node => node.getText()).join(","),
+      creators: bib.getChildren("creator", terms).map(node =>
+        node.getChild("Agent", foaf)?.getChildText("name", foaf) || ""),
+    };
+  });
+}
+
 function parseNdlRecords(xml) {
   const dc = XmlService.getNamespace("http://purl.org/dc/elements/1.1/");
   const ndl = XmlService.getNamespace("http://ndl.go.jp/dcndl/terms/");
@@ -156,27 +194,89 @@ function parseNdlRecords(xml) {
   }));
 }
 
-function lookupNdlAuthor(book) {
-  const url = "https://ndlsearch.ndl.go.jp/api/opensearch" +
+function ndlSearchUrl(book) {
+  return "https://ndlsearch.ndl.go.jp/api/opensearch" +
     "?dpid=iss-ndl-opac&mediatype=books&cnt=200&title=" + encodeURIComponent(book.title);
+}
+
+// Manual probe with a fixed title. Never read mail or modify the sheet.
+function debugNdlSearch() {
+  runNdlProbe_(false);
+}
+
+function debugNdlSru() {
+  runNdlProbe_(true);
+}
+
+function runNdlProbe_(sru) {
+  if (!CONFIG.FETCH_AUTHOR) {
+    Logger.log("NDL Search disabled");
+    return;
+  }
+  const book = splitBookTitle("もやしもん＋（２） (アフタヌーンコミックス)");
+  const url = sru ? ndlSruUrl(book) : ndlSearchUrl(book);
+  const start = Date.now();
+  Logger.log(new Date(start).toISOString() + " GET " + url);
   const response = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+  const status = response.getResponseCode();
+  const headers = response.getHeaders();
+  const details = {};
+  for (const key of Object.keys(headers)) {
+    if (/^(content-type|date|server|retry-after|via|x-cache|x-amz-cf-pop|x-request-id|cf-ray)$/i.test(key)) {
+      details[key] = headers[key];
+    }
+  }
+  Logger.log("NDL Search HTTP " + status + " (" + (Date.now() - start) + "ms) " + JSON.stringify(details));
+  const body = response.getContentText();
+  if (status === 200) {
+    try {
+      const records = sru ? parseSruRecords(body) : parseNdlRecords(body);
+      Logger.log("records=" + records.length + " author=" + (selectNdlAuthor(book, records) || UNKNOWN_AUTHOR));
+      return;
+    } catch (error) {
+      Logger.log("NDL response processing failed: " + error.message);
+    }
+  }
+  Logger.log("Body preview: " + body.slice(0, 4096).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 500));
+}
+
+function lookupNdlAuthor(book, deadline) {
+  const url = ndlSruUrl(book);
+  function fetchResults() {
+    const timeoutSeconds = Math.floor((deadline - Date.now()) / 1000);
+    if (timeoutSeconds < 1) return null;
+    return UrlFetchApp.fetch(url, { muteHttpExceptions: true, timeoutSeconds });
+  }
+  let response = fetchResults();
+  if (!response) return UNKNOWN_AUTHOR;
+  if (response.getResponseCode() === 503) {
+    const headers = response.getHeaders();
+    const retryAfter = Object.keys(headers).find((key) => key.toLowerCase() === "retry-after");
+    // Avoid long waits in Apps Script and never retry before the server permits.
+    if (deadline - Date.now() >= 3000 && (!retryAfter || Number(headers[retryAfter]) <= 2)) {
+      Logger.log("NDL Search HTTP 503, retrying once in 2s");
+      Utilities.sleep(2000);
+      response = fetchResults();
+      if (!response) return UNKNOWN_AUTHOR;
+    }
+  }
   if (response.getResponseCode() !== 200) {
     Logger.log("NDL Search HTTP " + response.getResponseCode());
     return UNKNOWN_AUTHOR;
   }
-  return selectNdlAuthor(book, parseNdlRecords(response.getContentText()));
+  return selectNdlAuthor(book, parseSruRecords(response.getContentText()));
 }
 
-function fetchAuthorFromNdl(bookTitle) {
-  if (!CONFIG.FETCH_AUTHOR) return UNKNOWN_AUTHOR;
+function fetchAuthorFromNdl(bookTitle, deadline = Date.now() + AUTHOR_BUDGET_MS) {
+  if (!CONFIG.FETCH_AUTHOR || Date.now() >= deadline) return UNKNOWN_AUTHOR;
   try {
     const book = splitBookTitle(bookTitle);
     if (!book.title) return UNKNOWN_AUTHOR;
-    const author = lookupNdlAuthor(book);
+    const author = lookupNdlAuthor(book, deadline);
     if (author !== null) return author;
     const retry = book.retry;
     if (!retry || !retry.title || retry.title === book.title) return UNKNOWN_AUTHOR;
-    return lookupNdlAuthor(retry) || UNKNOWN_AUTHOR;
+    return lookupNdlAuthor(retry, deadline) || UNKNOWN_AUTHOR;
   } catch (error) {
     Logger.log("NDL Search lookup failed: " + error.name);
     return UNKNOWN_AUTHOR;
@@ -284,7 +384,7 @@ function extractKindleBooksFromGmail() {
 
     // Append to spreadsheet
     Logger.log("\n📊 Appending books to Google Spreadsheet...");
-    const spreadsheetResult = appendToSpreadsheet(uniqueBooks);
+    const spreadsheetResult = appendToSpreadsheet(uniqueBooks, startTime.getTime() + AUTHOR_BUDGET_MS);
     result.spreadsheet = spreadsheetResult;
 
     // Calculate execution time
@@ -612,7 +712,7 @@ function getKindleTitles(sheet) {
 /**
  * Append books to Google Spreadsheet
  */
-function appendToSpreadsheet(books) {
+function appendToSpreadsheet(books, deadline = Date.now() + AUTHOR_BUDGET_MS) {
   if (!books || books.length === 0) {
     Logger.log("📊 No books to append to spreadsheet");
     return { success: true, booksAdded: 0 };
@@ -628,7 +728,7 @@ function appendToSpreadsheet(books) {
 
     // Keep author lookups outside the lock.
     const candidates = removeDuplicates(books, getKindleTitles(sheet)).map(
-      ({ title }) => [title, fetchAuthorFromNdl(title), "Kindle"]
+      ({ title }) => [title, fetchAuthorFromNdl(title, deadline), "Kindle"]
     );
     function summary(booksAdded) {
       Logger.log(
