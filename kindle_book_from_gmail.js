@@ -41,7 +41,7 @@ const CONFIG = {
   SPREADSHEET_ID: getFromScriptProperties("SPREADSHEET_ID"),
   SHEET_ID: getFromScriptProperties("SHEET_ID"),
 
-  // Send new book titles to NDL Search to look up authors.
+  // Allow NDL Search for new books and manual author retries.
   FETCH_AUTHOR: true,
 };
 
@@ -592,6 +592,48 @@ function removeDuplicates(books, seen = new Set()) {
   }
 
   return uniqueBooks;
+}
+
+function retryMissingAuthors() {
+  if (!CONFIG.FETCH_AUTHOR) {
+    Logger.log("Author lookup disabled");
+    return 0;
+  }
+  const sheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID).getSheetById(CONFIG.SHEET_ID);
+  if (!sheet) throw new Error(`Sheet with ID ${CONFIG.SHEET_ID} not found`);
+  const lastRow = sheet.getLastRow();
+  if (!lastRow) return 0;
+
+  const range = sheet.getRange(1, 1, lastRow, 3);
+  const rows = range.getValues();
+  const formulas = range.getFormulas();
+  const authors = new Map();
+  let updated = 0;
+  for (const [index, [title, author, format]] of rows.entries()) {
+    if (author !== UNKNOWN_AUTHOR || formulas[index][1] ||
+        normalizeBookKey(format) !== "kindle" || typeof title !== "string" || !title.trim()) continue;
+
+    if (!authors.has(title)) authors.set(title, fetchAuthorFromNdl(title));
+    const found = authors.get(title);
+    if (found === UNKNOWN_AUTHOR) continue;
+
+    // Recheck after the network call and save progress one cell at a time.
+    const lock = LockService.getScriptLock();
+    lock.waitLock(30000);
+    try {
+      const current = sheet.getRange(index + 1, 1, 1, 3);
+      const [currentTitle, currentAuthor, currentFormat] = current.getValues()[0];
+      if (currentTitle !== title || currentAuthor !== UNKNOWN_AUTHOR ||
+          currentFormat !== format || current.getFormulas()[0][1]) continue;
+      sheet.getRange(index + 1, 2).setValue(found);
+      SpreadsheetApp.flush();
+      updated++;
+    } finally {
+      lock.releaseLock();
+    }
+  }
+  Logger.log(`Updated ${updated} Kindle authors`);
+  return updated;
 }
 
 function getKindleTitles(sheet) {

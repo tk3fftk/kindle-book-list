@@ -221,6 +221,8 @@ Gmailの注文メールからKindle本を抽出してGoogleスプレッドシー
 
 GAS版では、既定で新規行の追加時に書名を[国立国会図書館サーチ（NDL Search）のAPI](https://ndlsearch.ndl.go.jp/help/api/)に送信し、著者名を検索します。書名を送信しない場合は、デプロイ前に `FETCH_AUTHOR` を `false` にしてください。ブラウザ版はこのAPIを使用しません。
 
+既存のKindle行で著者が `To be update` の場合は、GASエディタから `retryMissingAuthors()` を実行すると[著者を再検索](DEPLOYMENT_GAS.md#著者検索の設定)できます。
+
 詳細な手順については [DEPLOYMENT_GAS.md](DEPLOYMENT_GAS.md) を参照してください。
 
 ```bash

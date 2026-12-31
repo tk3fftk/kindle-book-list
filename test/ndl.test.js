@@ -77,8 +77,69 @@ function setup(...responses) {
     },
   });
   vm.runInContext(source, context);
-  return { context, requests, writes, lookup: context.fetchAuthorFromNdl };
+  return { context, requests, writes, sheet, lookup: context.fetchAuthorFromNdl };
 }
+
+function retrySetup(rows, ...responses) {
+  const fixture = setup(...responses);
+  fixture.sheet.getLastRow = () => rows.length;
+  fixture.sheet.getRange = (row, column, count) => ({
+    getValues: () => rows.slice(row - 1, row - 1 + count).map(r => r.slice(0, 3)),
+    getFormulas: () => rows.slice(row - 1, row - 1 + count).map(r => ["", r[3] || "", ""]),
+    setValue(value) {
+      fixture.writes.push([row, column, value]);
+      rows[row - 1][column - 1] = value;
+    },
+  });
+  return fixture;
+}
+
+test("retries only literal Kindle placeholders, sharing lookups across duplicate rows", () => {
+  const { context, requests, writes } = retrySetup([
+    [novel.title, unknown, "Kindle"],
+    ["Other", unknown, "Paper"],
+    ["Manual", "Author", "Kindle"],
+    ["Blank", "", "Kindle"],
+    ["  ", unknown, "Kindle"],
+    ["Formula", unknown, "Kindle", "=A1"],
+    [novel.title, unknown, " kindle "],
+  ], rss([novel]));
+  assert.equal(context.retryMissingAuthors(), 2);
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(writes, [[1, 2, "村田沙耶香"], [7, 2, "村田沙耶香"]]);
+});
+
+test("keeps failed lookups for later and continues with the next title", () => {
+  const { context, writes } = retrySetup([
+    ["Missing", unknown, "Kindle"], [novel.title, unknown, "Kindle"],
+  ], 503, rss([novel]));
+  assert.equal(context.retryMissingAuthors(), 1);
+  assert.deepEqual(writes, [[2, 2, "村田沙耶香"]]);
+});
+
+test("preserves edits made while looking up an author", () => {
+  const rows = [[novel.title, unknown, "Kindle"]];
+  const { context, writes } = retrySetup(rows, rss([novel]));
+  const fetch = context.UrlFetchApp.fetch;
+  context.UrlFetchApp.fetch = url => {
+    rows[0][1] = "Manual";
+    return fetch(url);
+  };
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.deepEqual(writes, []);
+});
+
+test("skips retries on empty sheets or when lookup is disabled", () => {
+  const rows = [];
+  const { context, requests, writes } = retrySetup(rows);
+  assert.equal(context.retryMissingAuthors(), 0);
+  rows.push([novel.title, unknown, "Kindle"]);
+  vm.runInContext("CONFIG.FETCH_AUTHOR = false", context);
+  assert.equal(context.retryMissingAuthors(), 0);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(writes, []);
+});
 
 test("uses only sheet properties and accepts consistent editions", () => {
   const { lookup, requests } = setup(rss([novel, novel]));
