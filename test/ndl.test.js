@@ -186,6 +186,29 @@ test("only removes one trailing label", () => {
   assert.deepEqual(queries(requests), ["作品 (副題) (未知の名称)", "作品 (副題)"]);
 });
 
+test("never assigns the main work's author to related works or special editions", () => {
+  const main = { ...novel, title: "作品" };
+  for (const name of ["外伝", "番外編", "公式ガイドブック", "ファンブック", "アンソロジーコミックス",
+    "画集", "小説", "愛蔵版コミックス", "English COMICS", "日本語版BOOKS"]) {
+    const title = "作品 (" + name + ")";
+    const { context, requests, writes } = setup(rss([main]), rss([main]));
+    context.appendToSpreadsheet([{ title }]);
+    assert.deepEqual(queries(requests), [title]);
+    assert.deepEqual(writes[0].rows, [[title, unknown, "Kindle"]]);
+  }
+});
+
+test("matches 14巻 only to volume 14 after removing the imprint", () => {
+  const title = "ダンジョン飯 14巻 (HARTA COMIX)";
+  const record = { title: "ダンジョン飯", volume: "14", creators: ["九井, 諒子"], credit: "九井諒子 著" };
+  const other = { ...record, volume: "4", creators: ["別人"] };
+  const { context, requests, writes } = setup(rss([other, record]));
+  context.appendToSpreadsheet([{ title }]);
+  assert.deepEqual(queries(requests), [record.title]);
+  assert.deepEqual(writes[0].rows, [[title, "九井諒子", "Kindle"]]);
+  assert.equal(setup(rss([other])).lookup(title), unknown);
+});
+
 test("protects subtitles, editions and volumes", () => {
   for (const suffix of ["（副題）", "(副題)", "　(副題)", " （副題）", " (上・下)", " (1-4)",
     " (改)", " (改訂)", " (新装)", " (完全版)", " (改訂版)", " (English Edition)", " (第２巻)"]) {

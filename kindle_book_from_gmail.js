@@ -60,14 +60,18 @@ function splitBookTitle(title) {
   const label = text.match(/\(([^()]+)\)$/);
   if (label && label.index) {
     const name = label[1].trim();
+    // A related work or edition can itself end in an imprint-like suffix.
+    const relatedWork = /外伝|番外編|ガイド|ファンブック|アンソロジー|画集|小説/;
+    const editionMarker = /(?:^|[^出])版|語(?:$|コミックス|文庫|新書|ブックス|\s*(?:COMICS|COMIX|BOOKS)$)|^(?:改|新装|完全)|\b(?:edition|english|japanese)\b/i;
+    if (relatedWork.test(name) || editionMarker.test(name)) return splitVolume(text);
+
     const base = text.slice(0, label.index).trim();
     const imprint = /(?:文庫(?:\s*(?:JA|SF|NF|NV|nex))?|新書|(?:コミックス|COMICS)(?:[\s・]*(?:DIGITAL|NEXT|エース|エイジ))?|COMIX|BOOKS|ブックス)$/i;
     if (KINDLE_IMPRINTS.has(name) || imprint.test(name)) return splitVolume(base);
 
-    // Never discard volume, edition or language markers on retry.
+    // Never discard volume markers on retry.
     const volumeMarker = /[\d巻]|^(?:第|vol\.?|前編|後編)|^[上中下・、,\/一二三四五六七八九十百\s〜~-]+$/i;
-    const editionMarker = /(?:版|語)$|^(?:改|新装|完全)|\b(?:edition|english|japanese)\b/i;
-    if (spacedLabel && name && !volumeMarker.test(name) && !editionMarker.test(name)) {
+    if (spacedLabel && name && !volumeMarker.test(name)) {
       return { ...splitVolume(text), retry: splitVolume(base) };
     }
   }
@@ -75,7 +79,7 @@ function splitBookTitle(title) {
 }
 
 function splitVolume(text) {
-  const match = text.match(/(?:\((\d+)\)|第(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
+  const match = text.match(/(?:\((\d+)\)|第?(\d+)巻|\s+(?:vol\.?\s*)?(\d+))$/i);
   if (!match || !match.index) return { title: text, volume: "" };
   return {
     title: text.slice(0, match.index).trim(),
